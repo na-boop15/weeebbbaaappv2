@@ -157,10 +157,10 @@ hr.div{border:none;border-top:1px solid var(--bd);margin:4px 0;}
 <div class="card">
   <div class="card-hd"><span class="snum">1</span>TXT 파일 선택</div>
   <label class="fpick" id="lblTxt">
-    <input type="file" accept=".txt" id="fileTxt">
+    <input type="file" accept=".txt,.zip,text/plain,application/zip,application/x-zip-compressed" id="fileTxt">
     <div class="fface" id="txtDropZone">
       <div class="ficon">📄</div>
-      <div class="fhint">여기를 탭하거나 <b>TXT 파일</b>을 끌어다 놓으세요</div>
+      <div class="fhint">여기를 탭하거나 <b>TXT 또는 ZIP 파일</b>을 끌어다 놓으세요</div>
     </div>
   </label>
   <div class="badge-ok" id="badgeOk"></div>
@@ -412,6 +412,8 @@ hr.div{border:none;border-top:1px solid var(--bd);margin:4px 0;}
       <!-- ② 챕터 제목 h3 -->
       <div class="ep-section">
         <div class="ep-sec-title">챕터 제목 (h1~h4 자동 감지)</div>
+        <div id="detectedTitleInfo" style="display:none;font-size:10.5px;line-height:1.6;margin:2px 0 6px;color:var(--mu);"></div>
+        <button type="button" id="btnFillH3FromOrig" style="display:none;margin:0 0 8px;background:var(--s2);border:1.5px solid var(--bd);border-radius:6px;color:var(--tx);font-size:11.5px;padding:5px 10px;cursor:pointer;">원본 값을 슬라이더에 넣기</button>
         <!-- 색상 체크박스 -->
         <div class="ep-ck-row">
           <input type="checkbox" id="ckH3Color">
@@ -478,6 +480,11 @@ hr.div{border:none;border-top:1px solid var(--bd);margin:4px 0;}
           <input type="checkbox" id="ckScColor">
           <label for="ckScColor">색상 직접 지정</label>
           <span class="ep-default-badge" id="scColorBadge">원본 색상 유지</span>
+        </div>
+        <div class="ep-ck-row">
+          <input type="checkbox" id="ckScOrigColor" disabled>
+          <label for="ckScOrigColor">원본 제목 색상 사용</label>
+          <span class="ep-default-badge" id="scOrigColorBadge" style="display:inline-block;">EPUB을 불러오면 감지돼요</span>
         </div>
         <div id="scColorControls" style="display:none;margin-top:4px;">
           <div class="ep-row">
@@ -953,9 +960,52 @@ async function loadChaptersFromText(text,displayName){
   return true;
 }
 
+/* ZIP 안의 TXT 읽기 — 여러 개면 파일명 순(숫자 자연 정렬)으로 이어붙인다 */
+function decodeTxtBytes(buf){
+  try{return new TextDecoder('utf-8',{fatal:true}).decode(buf);}
+  catch(e){
+    try{return new TextDecoder('euc-kr').decode(buf);}
+    catch(e2){return new TextDecoder('utf-8').decode(buf);}
+  }
+}
+async function readTxtFromZip(file){
+  var zip=await JSZip.loadAsync(file,{decodeFileName:function(bytes){
+    var u=(bytes instanceof Uint8Array)?bytes:new Uint8Array(bytes);
+    try{return new TextDecoder('utf-8',{fatal:true}).decode(u);}
+    catch(e){try{return new TextDecoder('euc-kr').decode(u);}catch(e2){return new TextDecoder('utf-8').decode(u);}}
+  }});
+  var entries=[];
+  zip.forEach(function(path,entry){
+    if(entry.dir)return;
+    if(!/\.txt$/i.test(path))return;
+    if(/(^|\/)__MACOSX\//.test(path)||/(^|\/)\._/.test(path))return;
+    entries.push({path:path,entry:entry});
+  });
+  entries.sort(function(a,b){return a.path.localeCompare(b.path,'ko',{numeric:true});});
+  var texts=[];
+  for(var i=0;i<entries.length;i++){
+    var buf=await entries[i].entry.async('uint8array');
+    texts.push(decodeTxtBytes(buf).replace(/\r\n?/g,'\n'));
+  }
+  return{count:entries.length,text:texts.join('\n\n')};
+}
+
 document.getElementById('fileTxt').addEventListener('change',async function(){
   var f=this.files[0];if(!f)return;
-  if(!f.name.toLowerCase().endsWith('.txt')){toast('TXT 파일만 가능합니다','err');return;}
+  var lower=f.name.toLowerCase();
+  if(lower.endsWith('.zip')){
+    try{
+      var z=await readTxtFromZip(f);
+      if(!z.count){toast('ZIP 안에 TXT 파일이 없습니다','err');return;}
+      if(!z.text.trim()){toast('ZIP 안 TXT 내용이 비어 있습니다','err');return;}
+      var ok=await loadChaptersFromText(z.text,f.name);
+      if(ok&&z.count>1)toast('ZIP 안 TXT '+z.count+'개를 이어붙였어요','ok');
+    }catch(ex){
+      toast('ZIP 읽기 실패: '+(ex&&ex.message?ex.message:ex),'err');
+    }
+    return;
+  }
+  if(!lower.endsWith('.txt')){toast('TXT 또는 ZIP 파일만 가능합니다','err');return;}
   var reader=new FileReader();
   reader.onerror=function(){toast('파일 읽기 실패','err');};
   reader.onload=async function(e){
@@ -1634,6 +1684,219 @@ async function findCssInZip(zip){
 }
 
 /* css 텍스트에서 body의 line-height/좌우마진, p의 위/아래 마진(em 단위)을 감지 */
+/* ══════════ 원본 EPUB 챕터 제목의 CSS 값 감지 (폰트 크기 · 위/아래 여백 · 색상) ══════════
+   원본 CSS를 간이 캐스케이드로 계산한다(!important > 인라인 > 명시도 > 순서).
+   ※ 제목 여백이 안 바뀌던 원인: 원본이 h1.chapter-title / .title 같은 "class가 붙은 선택자"로
+      margin을 !important 지정하면, 태그 선택자(h1)만 패치한 규칙은 명시도에서 져서 무시된다.
+      → 제목에 매칭되는 원본 선택자들을 그대로 뽑아서, 같은 선택자로 덮어쓰는 규칙을 뒤에 추가한다. */
+function stripCssComments(css){return String(css||'').replace(/\/\*[\s\S]*?\*\//g,'');}
+function parseCssRules(css,out,state){
+  css=stripCssComments(css);
+  var i=0,n=css.length;
+  while(i<n){
+    var open=css.indexOf('{',i);
+    if(open<0)break;
+    var prelude=css.slice(i,open).trim();
+    var depth=1,j=open+1;
+    for(;j<n;j++){
+      var ch=css.charAt(j);
+      if(ch==='{')depth++;
+      else if(ch==='}'){depth--;if(depth===0)break;}
+    }
+    var body=css.slice(open+1,j);
+    if(prelude.charAt(0)==='@'){
+      var isDark=/prefers-color-scheme\s*:\s*dark/i.test(prelude);
+      if(/^@(media|supports)/i.test(prelude)&&!isDark)parseCssRules(body,out,state);
+    }else if(prelude){
+      out.push({sel:prelude,decl:body,order:state.order++});
+    }
+    i=j+1;
+  }
+  return out;
+}
+function cssSpecificity(sel){
+  var ids=(sel.match(/#[\w-]+/g)||[]).length;
+  var cls=(sel.match(/\.[\w-]+/g)||[]).length+(sel.match(/\[[^\]]*\]/g)||[]).length;
+  var tags=0;
+  sel.split(/[\s>+~]+/).forEach(function(c){if(/^[a-zA-Z]/.test(c))tags++;});
+  return ids*10000+cls*100+tags;
+}
+function selMatchesHeading(sel,h){
+  if(/:/.test(sel)||/\[/.test(sel))return false;
+  var parts=sel.trim().split(/\s*[>+~]\s*|\s+/);
+  var last=parts[parts.length-1];
+  var m=last.match(/^([a-zA-Z][\w-]*|\*)?((?:[.#][\w-]+)*)$/);
+  if(!m)return false;
+  if(m[1]&&m[1]!=='*'&&m[1].toLowerCase()!==h.tag)return false;
+  var toks=m[2].match(/[.#][\w-]+/g)||[];
+  if(!m[1]&&!toks.length)return false;
+  for(var k=0;k<toks.length;k++){
+    if(toks[k].charAt(0)==='.'){if(h.classes.indexOf(toks[k].slice(1))<0)return false;}
+    else if(h.id!==toks[k].slice(1))return false;
+  }
+  return true;
+}
+function expandBox(prop,val){
+  var v=val.trim().split(/\s+/);
+  var t,b;
+  if(v.length===1){t=v[0];b=v[0];}
+  else if(v.length===2){t=v[0];b=v[0];}
+  else{t=v[0];b=v[2];}
+  var o={};o[prop+'-top']=t;o[prop+'-bottom']=b;return o;
+}
+function parseDecls(body){
+  var list=[];
+  body.split(';').forEach(function(d){
+    var k=d.indexOf(':');if(k<0)return;
+    var prop=d.slice(0,k).trim().toLowerCase();
+    var val=d.slice(k+1).trim();
+    var imp=/!\s*important/i.test(val);
+    val=val.replace(/!\s*important/i,'').trim();
+    if(!prop||!val)return;
+    if(prop==='margin'||prop==='padding'){
+      var ex=expandBox(prop,val);
+      Object.keys(ex).forEach(function(x){list.push({prop:x,val:ex[x],imp:imp});});
+    }else list.push({prop:prop,val:val,imp:imp});
+  });
+  return list;
+}
+/* 실제 제목 heading 요소(tag/class/id/인라인 style)를 sampleHtml에서 찾는다 */
+function findTitleElement(html){
+  if(!html)return null;
+  var st=detectTitleStructure(html);
+  var tag=st.tag;
+  if(!tag)return null;
+  var re=new RegExp('<'+tag+'\\b([^>]*)>([\\s\\S]*?)</'+tag+'>','gi');
+  var m;
+  while((m=re.exec(html))!==null){
+    var txt=m[2].replace(/<[^>]+>/g,'').replace(/&nbsp;|\u00a0/g,'').trim();
+    if(!txt)continue;
+    var attrs=m[1];
+    var cm=attrs.match(/class\s*=\s*["']([^"']*)["']/i);
+    var im=attrs.match(/\bid\s*=\s*["']([^"']*)["']/i);
+    var sm=attrs.match(/style\s*=\s*["']([^"']*)["']/i);
+    var inner=m[2];
+    var innerStyle='';
+    var sp=inner.match(/<(?:span|font|b|strong)\b[^>]*style\s*=\s*["']([^"']*)["']/i);
+    if(sp)innerStyle=sp[1];
+    var fontColor=inner.match(/<font\b[^>]*color\s*=\s*["']([^"']*)["']/i);
+    return{tag:tag,classes:cm?cm[1].split(/\s+/).filter(Boolean):[],id:im?im[1]:'',
+           style:sm?sm[1]:'',innerStyle:innerStyle,fontColor:fontColor?fontColor[1]:''};
+  }
+  return null;
+}
+function detectTitleCssValues(css,html){
+  var out={found:false,tag:null,classes:[],fontSize:null,marginTop:null,marginBottom:null,
+           paddingTop:null,paddingBottom:null,color:null,selectors:[]};
+  var h=findTitleElement(html);
+  if(!h)return out;
+  out.found=true;out.tag=h.tag;out.classes=h.classes;
+  var rules=parseCssRules(css||'',[],{order:0});
+  var cand={};
+  var seenSel={};
+  rules.forEach(function(r){
+    r.sel.split(',').forEach(function(sel){
+      sel=sel.trim();
+      if(!sel||!selMatchesHeading(sel,h))return;
+      var spec=cssSpecificity(sel);
+      var decls=parseDecls(r.decl);
+      var touches=false;
+      decls.forEach(function(d){
+        if(/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color)$/.test(d.prop)){
+          var key=d.prop;
+          var rank=[d.imp?1:0,spec,r.order];
+          var cur=cand[key];
+          if(!cur||rank[0]>cur.rank[0]||(rank[0]===cur.rank[0]&&(rank[1]>cur.rank[1]||(rank[1]===cur.rank[1]&&rank[2]>=cur.rank[2]))))
+            cand[key]={val:d.val,rank:rank};
+          if(/^(margin|padding)/.test(key))touches=true;
+        }
+      });
+      if(touches&&!seenSel[sel]){seenSel[sel]=1;out.selectors.push(sel);}
+    });
+  });
+  /* 인라인 style (css의 !important가 아니면 인라인이 이김) */
+  if(h.style){
+    parseDecls(h.style).forEach(function(d){
+      if(!/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color)$/.test(d.prop))return;
+      var cur=cand[d.prop];
+      if(!cur||cur.rank[0]===0||d.imp)cand[d.prop]={val:d.val,rank:[2,0,0]};
+    });
+  }
+  if(!cand.color){
+    var ic=null;
+    if(h.innerStyle){
+      var cm=h.innerStyle.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i);
+      if(cm)ic=cm[1].replace(/!\s*important/i,'').trim();
+    }
+    if(!ic&&h.fontColor)ic=h.fontColor;
+    if(ic)cand.color={val:ic,rank:[0,0,0]};
+  }
+  function g(k){return cand[k]?cand[k].val:null;}
+  out.fontSize=g('font-size');out.marginTop=g('margin-top');out.marginBottom=g('margin-bottom');
+  out.paddingTop=g('padding-top');out.paddingBottom=g('padding-bottom');out.color=g('color');
+  return out;
+}
+/* "1.5em" / "24px" 같은 값을 em 숫자로 (슬라이더용). 변환 불가면 null */
+function cssLenToEm(v){
+  if(v==null)return null;
+  var m=String(v).trim().match(/^(-?[\d.]+)\s*(em|rem|px|pt|%)?$/i);
+  if(!m)return null;
+  var n=parseFloat(m[1]);if(isNaN(n))return null;
+  var u=(m[2]||'').toLowerCase();
+  if(u==='em'||u==='rem')return n;
+  if(u==='px')return n/16;
+  if(u==='pt')return n/12;
+  if(u==='%')return n/100;
+  if(n===0)return 0;
+  return null;
+}
+function isNonZeroLen(v){
+  if(v==null)return false;
+  var m=String(v).trim().match(/^-?[\d.]+/);
+  return m?parseFloat(m[0])!==0:true;
+}
+
+var origTitleInfo=null;
+function showOrigTitleInfo(info){
+  origTitleInfo=info;
+  var box=document.getElementById('detectedTitleInfo');
+  var ck=document.getElementById('ckScOrigColor');
+  var badge=document.getElementById('scOrigColorBadge');
+  var fillBtn=document.getElementById('btnFillH3FromOrig');
+  if(box){
+    if(!info||!info.found){
+      box.style.display='block';box.style.color='var(--mu)';
+      box.textContent='📎 원본 제목 태그(h1~h4)를 찾지 못했어요. 제목이 p 등으로 되어 있을 수 있어요.';
+    }else{
+      var sel=info.tag+(info.classes.length?'.'+info.classes.join('.'):'');
+      var fs=info.fontSize||'지정 없음(기본값)';
+      var mt=info.marginTop||'지정 없음', mb=info.marginBottom||'지정 없음';
+      var pad=(isNonZeroLen(info.paddingTop)||isNonZeroLen(info.paddingBottom))
+        ?' · 안쪽여백(padding) 위/아래 '+(info.paddingTop||'0')+' / '+(info.paddingBottom||'0'):'';
+      var col=info.color?info.color:'지정 없음';
+      var sw=info.color?'<span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+info.color+';"></span> ':'';
+      box.style.display='block';box.style.color='var(--mu)';
+      box.innerHTML='📎 원본 제목 <b>'+sel+'</b> — 폰트 크기 <b>'+fs+'</b> · 위/아래 여백 <b>'+mt+' / '+mb+'</b>'+pad+' · 색상 '+sw+'<b>'+col+'</b>';
+    }
+  }
+  if(fillBtn){
+    var ok=info&&info.found&&(cssLenToEm(info.fontSize)!=null||cssLenToEm(info.marginTop)!=null||cssLenToEm(info.marginBottom)!=null);
+    fillBtn.style.display=ok?'inline-block':'none';
+  }
+  if(ck&&badge){
+    if(info&&info.found&&info.color){
+      ck.disabled=false;
+      badge.style.display='inline-block';
+      badge.innerHTML='감지됨 <span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+info.color+';"></span> '+info.color;
+    }else{
+      ck.checked=false;ck.disabled=true;
+      badge.style.display='inline-block';
+      badge.textContent=(info&&info.found)?'원본 제목에 지정된 색상이 없어요':'EPUB을 불러오면 감지돼요';
+    }
+  }
+  updateEpScPreview();
+}
+
 function detectBodyCssValues(css){
   var out={lineHeight:null,bodyMargin:null,pMarginTop:null,pMarginBottom:null};
   if(!css)return out;
@@ -1735,6 +1998,7 @@ document.getElementById('fileEpub').addEventListener('change',async function(){
       var cssInfo=await findCssInZip(epubZip);
       var det=detectBodyCssValues(cssInfo.css);
       applyDetectedCssValues(det);
+      showOrigTitleInfo(detectTitleCssValues(cssInfo.css,cssInfo.sampleHtml));
     }catch(ex){}
   }catch(e){toast('EPUB 읽기 실패: '+e.message,'err');}
 });
@@ -1777,6 +2041,31 @@ document.getElementById('btnScColorFromH3').addEventListener('click',function(){
     updateEpScPreview();
   }
 });
+document.getElementById('ckScOrigColor').addEventListener('change',function(){
+  /* 원본 제목 색상 사용과 '색상 직접 지정'은 동시에 쓰지 않음 */
+  if(this.checked){
+    var ckc=document.getElementById('ckScColor');
+    if(ckc.checked){ckc.checked=false;ckc.dispatchEvent(new Event('change'));}
+  }
+  updateEpScPreview();
+});
+document.getElementById('btnFillH3FromOrig').addEventListener('click',function(){
+  var i=origTitleInfo;if(!i||!i.found)return;
+  function clamp(v,a,b){return Math.min(b,Math.max(a,v));}
+  function setPair(id,val,lbl,unitFmt){
+    var r=document.getElementById(id),n=document.getElementById(id+'Num');
+    r.value=val;n.value=val;
+    var l=document.getElementById(lbl);if(l)l.textContent=unitFmt(val);
+  }
+  var fs=cssLenToEm(i.fontSize),mt=cssLenToEm(i.marginTop),mb=cssLenToEm(i.marginBottom);
+  if(fs!=null)setPair('epH3FS',(Math.round(clamp(fs,0.8,2)*20)/20).toFixed(2).replace(/0$/,''),'lblEpH3FS',function(v){return v+'em';});
+  if(mt!=null)setPair('epH3MT',(Math.round(clamp(mt,0,12)*2)/2).toString(),'lblEpH3MT',function(v){return v+'em';});
+  if(mb!=null)setPair('epH3MB',(Math.round(clamp(mb,0,12)*2)/2).toString(),'lblEpH3MB',function(v){return v+'em';});
+  var ck=document.getElementById('ckH3Detail');
+  if(!ck.checked){ck.checked=true;ck.dispatchEvent(new Event('change'));}
+  updateEpH3Preview();
+  toast('원본 값을 슬라이더에 넣었어요 (슬라이더 범위 안으로 반올림)','ok');
+});
 document.getElementById('ckScCenter').addEventListener('change',function(){updateEpScPreview();});
 document.getElementById('ckScDetail').addEventListener('change',function(){
   document.getElementById('scControls').style.display=this.checked?'flex':'none';
@@ -1814,6 +2103,8 @@ function updateEpH3Preview(){
 function updateEpScPreview(){
   var useColor=document.getElementById('ckScColor').checked;
   var color=useColor?document.getElementById('epScColor').value:'#888';
+  var ckOrig=document.getElementById('ckScOrigColor');
+  if(ckOrig&&ckOrig.checked&&origTitleInfo&&origTitleInfo.color)color=origTitleInfo.color;
   var fs=document.getElementById('ckScDetail').checked?document.getElementById('epScFS').value:'1.1';
   var center=document.getElementById('ckScCenter').checked;
   var el=document.getElementById('epScPreview');
@@ -2053,6 +2344,7 @@ document.getElementById('btnEpubSave').addEventListener('click',async function()
     var useH3Bold =document.getElementById('ckH3Bold').checked;
     var useH3Dim  =document.getElementById('ckH3Detail').checked;
     var useScColor=document.getElementById('ckScColor').checked;
+    var useScOrigColor=document.getElementById('ckScOrigColor').checked;
     var useScAlign=document.getElementById('ckScCenter').checked;
     var useScDim  =document.getElementById('ckScDetail').checked;
     var useComment=document.getElementById('ckComment').checked;
@@ -2106,11 +2398,25 @@ document.getElementById('btnEpubSave').addEventListener('click',async function()
     /* 실제 제목에 쓰인 heading 태그 감지 — 사이트에 따라 h3 대신 h4 등을 쓰는 경우,
        'h3'로 고정 패치하면 아무 효과 없는 빈 규칙만 추가되고 진짜 제목은 안 바뀐다 */
     var titleStruct=sampleHtml?detectTitleStructure(sampleHtml):{boxClasses:[],tag:'h3'};
+    /* 원본 제목 CSS 감지(원본 색상/선택자) — 패치 전 원본 css 기준 */
+    var origTitleSave=detectTitleCssValues(css,sampleHtml);
+    if(useH3Dim&&(isNonZeroLen(origTitleSave.paddingTop)||isNonZeroLen(origTitleSave.paddingBottom))){
+      h3patches['padding-top']='0!important';
+      h3patches['padding-bottom']='0!important';
+    }
     var titleTag=titleStruct.tag;
     var needsVisibleTitleTagging=false;
     if(Object.keys(h3patches).length>0){
       if(titleTag){
         patched=patchBlock(patched,titleTag,h3patches);
+        /* 원본이 h1.chapter-title / .title 처럼 class가 붙은 선택자로 margin(!important)을 지정했다면
+           태그 선택자만 패치한 규칙은 명시도에서 져서 여백이 안 바뀐다 → 같은 선택자로 덮어쓰기 */
+        var overrideSels=(origTitleSave.selectors||[]).filter(function(x){return x.toLowerCase()!==titleTag;});
+        if(overrideSels.length){
+          var ovProps=Object.keys(h3patches).map(function(k){return k+':'+h3patches[k];}).join(';');
+          overrideSels.forEach(function(sel){patched+='\n'+sel+'{'+ovProps+'}';});
+          toast('제목에 쓰인 원본 선택자('+overrideSels.length+'개)도 함께 덮어씀','ok');
+        }
         if(titleTag!=='h3') toast('이 책의 제목 태그는 '+titleTag+'로 감지되어 그쪽에 적용됨','ok');
       }else if(sampleHtml&&detectVisibleTitleAfterEmptyHeading(sampleHtml)){
         /* h1~h4가 전부 비어있는(마커용) 이 EPUB은, 그 마커 바로 뒤 처음 나오는
@@ -2217,7 +2523,11 @@ document.getElementById('btnEpubSave').addEventListener('click',async function()
     if(!commentClass)commentClass='comment';
 
     var scPatches={};
-    if(useScColor) scPatches['color']=document.getElementById('epScColor').value+'!important';
+    if(useScOrigColor){
+      var oc=(origTitleSave&&origTitleSave.color)||(origTitleInfo&&origTitleInfo.color)||null;
+      if(oc)scPatches['color']=oc+'!important';
+      else toast('원본 제목 색상을 찾지 못해 장면전환 색상은 그대로 둠','wrn');
+    }else if(useScColor) scPatches['color']=document.getElementById('epScColor').value+'!important';
     if(useScAlign) scPatches['text-align']='center!important';
     if(useScDim){
       scPatches['font-size']=document.getElementById('epScFS').value+'em!important';
