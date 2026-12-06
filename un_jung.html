@@ -1787,7 +1787,7 @@ function findTitleElement(html){
 }
 function detectTitleCssValues(css,html){
   var out={found:false,tag:null,classes:[],fontSize:null,marginTop:null,marginBottom:null,
-           paddingTop:null,paddingBottom:null,color:null,selectors:[]};
+           paddingTop:null,paddingBottom:null,color:null,gradient:null,gradientFirst:null,selectors:[]};
   var h=findTitleElement(html);
   if(!h)return out;
   out.found=true;out.tag=h.tag;out.classes=h.classes;
@@ -1802,7 +1802,7 @@ function detectTitleCssValues(css,html){
       var decls=parseDecls(r.decl);
       var touches=false;
       decls.forEach(function(d){
-        if(/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color)$/.test(d.prop)){
+        if(/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color|background|background-image|background-clip|-webkit-background-clip|-webkit-text-fill-color)$/.test(d.prop)){
           var key=d.prop;
           var rank=[d.imp?1:0,spec,r.order];
           var cur=cand[key];
@@ -1817,7 +1817,7 @@ function detectTitleCssValues(css,html){
   /* 인라인 style (css의 !important가 아니면 인라인이 이김) */
   if(h.style){
     parseDecls(h.style).forEach(function(d){
-      if(!/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color)$/.test(d.prop))return;
+      if(!/^(font-size|margin-top|margin-bottom|padding-top|padding-bottom|color|background|background-image|background-clip|-webkit-background-clip|-webkit-text-fill-color)$/.test(d.prop))return;
       var cur=cand[d.prop];
       if(!cur||cur.rank[0]===0||d.imp)cand[d.prop]={val:d.val,rank:[2,0,0]};
     });
@@ -1832,9 +1832,32 @@ function detectTitleCssValues(css,html){
     if(ic)cand.color={val:ic,rank:[0,0,0]};
   }
   function g(k){return cand[k]?cand[k].val:null;}
+  /* 그라데이션 글자색: background(-image)에 gradient가 있고 text-fill-color:transparent 또는 background-clip:text */
+  var bg=g('background-image')||g('background')||'';
+  var gm=extractGradient(bg);
+  var fill=(g('-webkit-text-fill-color')||'').toLowerCase();
+  var clip=((g('-webkit-background-clip')||'')+' '+(g('background-clip')||'')).toLowerCase();
+  if(gm&&(/transparent/.test(fill)||/\btext\b/.test(clip))){
+    out.gradient=gm;
+    var fc=gm.match(/(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\))/);
+    out.gradientFirst=fc?fc[1]:null;
+  }
   out.fontSize=g('font-size');out.marginTop=g('margin-top');out.marginBottom=g('margin-bottom');
   out.paddingTop=g('padding-top');out.paddingBottom=g('padding-bottom');out.color=g('color');
   return out;
+}
+/* background 값에서 linear-/radial-/conic-gradient(...) 부분만 괄호 짝을 맞춰 뽑는다 */
+function extractGradient(v){
+  if(!v)return null;
+  var m=/(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.exec(v);
+  if(!m)return null;
+  var i=m.index+m[0].length,depth=1;
+  for(;i<v.length;i++){
+    if(v.charAt(i)==='(')depth++;
+    else if(v.charAt(i)===')'){depth--;if(depth===0)break;}
+  }
+  if(depth!==0)return null;
+  return v.slice(m.index,i+1);
 }
 /* "1.5em" / "24px" 같은 값을 em 숫자로 (슬라이더용). 변환 불가면 null */
 function cssLenToEm(v){
@@ -1873,8 +1896,9 @@ function showOrigTitleInfo(info){
       var mt=info.marginTop||'지정 없음', mb=info.marginBottom||'지정 없음';
       var pad=(isNonZeroLen(info.paddingTop)||isNonZeroLen(info.paddingBottom))
         ?' · 안쪽여백(padding) 위/아래 '+(info.paddingTop||'0')+' / '+(info.paddingBottom||'0'):'';
-      var col=info.color?info.color:'지정 없음';
-      var sw=info.color?'<span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+info.color+';"></span> ':'';
+      var col=info.color?info.color:(info.gradient?'그라데이션':'지정 없음');
+      var swBg=info.color||info.gradient;
+      var sw=swBg?'<span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+swBg+';"></span> ':'';
       box.style.display='block';box.style.color='var(--mu)';
       box.innerHTML='📎 원본 제목 <b>'+sel+'</b> — 폰트 크기 <b>'+fs+'</b> · 위/아래 여백 <b>'+mt+' / '+mb+'</b>'+pad+' · 색상 '+sw+'<b>'+col+'</b>';
     }
@@ -1884,10 +1908,10 @@ function showOrigTitleInfo(info){
     fillBtn.style.display=ok?'inline-block':'none';
   }
   if(ck&&badge){
-    if(info&&info.found&&info.color){
+    if(info&&info.found&&(info.color||info.gradient)){
       ck.disabled=false;
       badge.style.display='inline-block';
-      badge.innerHTML='감지됨 <span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+info.color+';"></span> '+info.color;
+      badge.innerHTML='감지됨 <span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--bd);vertical-align:middle;background:'+(info.color||info.gradient)+';"></span> '+(info.color?info.color:'그라데이션');
     }else{
       ck.checked=false;ck.disabled=true;
       badge.style.display='inline-block';
@@ -2104,6 +2128,7 @@ function updateEpScPreview(){
   var useColor=document.getElementById('ckScColor').checked;
   var color=useColor?document.getElementById('epScColor').value:'#888';
   var ckOrig=document.getElementById('ckScOrigColor');
+  var useGrad=!!(ckOrig&&ckOrig.checked&&origTitleInfo&&origTitleInfo.gradient&&!origTitleInfo.color);
   if(ckOrig&&ckOrig.checked&&origTitleInfo&&origTitleInfo.color)color=origTitleInfo.color;
   var fs=document.getElementById('ckScDetail').checked?document.getElementById('epScFS').value:'1.1';
   var center=document.getElementById('ckScCenter').checked;
@@ -2113,6 +2138,10 @@ function updateEpScPreview(){
     el.style.color=color;
     el.style.display='block';
     el.style.textAlign=center?'center':'left';
+    el.style.background=useGrad?origTitleInfo.gradient:'';
+    el.style.webkitBackgroundClip=useGrad?'text':'';
+    el.style.backgroundClip=useGrad?'text':'';
+    el.style.webkitTextFillColor=useGrad?'transparent':'';
   }
 }
 
@@ -2525,7 +2554,18 @@ document.getElementById('btnEpubSave').addEventListener('click',async function()
     var scPatches={};
     if(useScOrigColor){
       var oc=(origTitleSave&&origTitleSave.color)||(origTitleInfo&&origTitleInfo.color)||null;
-      if(oc)scPatches['color']=oc+'!important';
+      var og=(origTitleSave&&origTitleSave.gradient)||(origTitleInfo&&origTitleInfo.gradient)||null;
+      if(oc){
+        scPatches['color']=oc+'!important';
+      }else if(og){
+        /* 제목이 그라데이션 글자색(background-clip:text)이면 장면전환에도 같은 그라데이션을 입힌다 */
+        var ogFirst=(origTitleSave&&origTitleSave.gradientFirst)||(origTitleInfo&&origTitleInfo.gradientFirst)||null;
+        if(ogFirst)scPatches['color']=ogFirst+'!important';
+        scPatches['background']=og+'!important';
+        scPatches['-webkit-text-fill-color']='transparent!important';
+        scPatches['-webkit-background-clip']='text!important';
+        scPatches['background-clip']='text!important';
+      }
       else toast('원본 제목 색상을 찾지 못해 장면전환 색상은 그대로 둠','wrn');
     }else if(useScColor) scPatches['color']=document.getElementById('epScColor').value+'!important';
     if(useScAlign) scPatches['text-align']='center!important';
